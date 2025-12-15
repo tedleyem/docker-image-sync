@@ -1,0 +1,124 @@
+---
+- name: Pull Docker image tags from Docker Hub
+  hosts: development
+  gather_facts: no
+  vars:
+    docker_hub_url: "https://registry.hub.docker.com/v2/repositories/library"
+    harbor_registry: "private.registry.com"
+    harbor_project: "develop"
+    harbor_username: "robot$automation-ansible"
+    harbor_password: "06KQrmi2DwosxBkrkdFf8qgFS6nRLo3q"
+    docker_images:
+      - "nginx"
+      - "redis"
+      - "mysql"
+      - "wordpress"
+
+  tasks:
+    - name: Get tags for each Docker image
+      uri:
+        url: "{{ docker_hub_url }}/{{ item }}/tags?page_size=100"
+        return_content: yes
+      loop: "{{ docker_images }}"
+      register: docker_tag_results
+
+    - name: Get last 5 docker images tags in key-value list
+      set_fact:
+        docker_image_tags: >-
+          {{
+            docker_image_tags | default({}) |
+            combine({
+              item.item: (
+                (item.content | from_json).results | default([]) | 
+                map(attribute='name') | select('string') | list
+              )[0:5]
+            })
+          }}
+      loop: "{{ docker_tag_results.results }}"
+      when: item.content is defined
+
+    # Fail check to confirm prevention of ansible ZeroDivisionError
+    - name: Fail if any Docker Hub image has no valid tags
+      fail:
+        msg: "Image '{{ item.key }}' returned no valid tags."
+      when: item.value | length == 0
+      loop: "{{ docker_image_tags | dict2items }}"
+
+    - name: Show image tags (last 5)
+      debug:
+        var: docker_image_tags
+
+    - name: Get tags from Harbor
+      uri:
+        url: "https://{{ harbor_registry }}/api/v2.0/projects/{{ harbor_project }}/repositories/{{ item }}/artifacts?page_size=100"
+        method: GET
+        user: "{{ harbor_username }}"
+        password: "{{ harbor_password }}"
+        force_basic_auth: yes
+        return_content: yes
+        status_code: 200
+        validate_certs: no
+      loop: "{{ docker_images }}"
+      register: harbor_tag_results
+
+    - name: Build dictionary with top 5 latest tags per image
+      set_fact:
+        harbor_image_tags: >-
+          {{
+            harbor_image_tags | default({}) |
+            combine({
+              item.item: (
+                (
+                  item.content | from_json | default([]) |
+                  selectattr('tags', 'defined') |
+                  map(attribute='tags') |
+                  select('defined') |
+                  select('iterable') |
+                  sum(start=[]) |
+                  selectattr('name', 'defined') |
+                  map(attribute='name') |
+                  list | unique
+                )[0:5]
+              )
+            })
+          }}
+      loop: "{{ harbor_tag_results.results }}"
+      when: item.content is defined
+
+    - name: Print latest 5 tags per image
+      debug:
+        var: harbor_image_tags
+
+    # tag and push images based new list of missing tags
+    - name: Build list of missing image/tag pairs from Harbor
+      set_fact:
+        missing_image_tags: []
+
+    - name: Add missing image/tag pairs
+      set_fact:
+        missing_image_tags: "{{ missing_image_tags + [ {'image': item.0.key, 'tag': item.1} ] }}"
+      loop: "{{ docker_image_tags | dict2items | subelements('value') }}"
+      loop_control:
+        label: "{{ item.0.key }}:{{ item.1 }}"
+      when: item.1 not in (harbor_image_tags[item.0.key] | default([]))
+
+    - name: Sync missing Docker images to Harbor
+      block:
+        - name: Sync Plan
+          debug:
+            var: missing_image_tags
+
+        - name: Pull missing Docker Hub images
+          ansible.builtin.shell: docker pull {{ item.image }}:{{ item.tag }}
+          loop: "{{ missing_image_tags }}"
+
+        - name: Tag image for Harbor
+          ansible.builtin.shell: >
+            docker tag {{ item.image }}:{{ item.tag }}
+            {{ harbor_registry }}/{{ harbor_project }}/{{ item.image }}:{{ item.tag }}
+          loop: "{{ missing_image_tags }}"
+
+        - name: Push image to Harbor
+          ansible.builtin.shell: >
+            docker push {{ harbor_registry }}/{{ harbor_project }}/{{ item.image }}:{{ item.tag }}
+          loop: "{{ missing_image_tags }}"
