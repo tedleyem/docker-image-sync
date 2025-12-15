@@ -28,11 +28,11 @@ def run_command(cmd):
     print(f"Running: {cmd}")
     process = subprocess.run(cmd, shell=True, capture_output=True, text=True)
     if process.returncode != 0:
-        print(f"❌ Command failed: {cmd}\n")
-        print(f"❌ Error: {process.stderr}\n")
+        print(f"Command failed: {cmd}\n")
+        print(f"Error: {process.stderr}\n")
         exit()
     else:
-        print(f"✅ Success: {cmd}")
+        print(f"Success: {cmd}")
 
 def get_docker_image_tags(IMAGE_NAMES):
     """
